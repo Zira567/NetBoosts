@@ -1,12 +1,32 @@
 import Bridge from "./bridge.js";
 import I18n from "./i18n.js";
-
-const STATE_DIR = "/data/adb/modules/netboost";
+import {
+  STATE_DIR,
+  isValidSysctlKey,
+  isValidSysctlValue,
+  normalizeSpace,
+  escapeHtml,
+  makeClickable,
+  setPressed
+} from "./core.js";
+import { loadDnsProfiles } from "./dns.js";
+import { refreshStatus } from "./status.js";
+import {
+  initNetworkTest,
+  setNetworkTestState,
+  getNetworkTestState
+} from "./network.js";
+import {
+  parseTcpResolution,
+  renderTcpResolution,
+  loadTcpResolution
+} from "./tcp-resolution.js";
 const { t, pick } = I18n;
 let detectedAlgos = [];
 let tcpPresets = [];
-
-// --- Iconografía SVG (capa de render; no altera la lógica funcional) ---
+let previewPreset = null;
+let previewCard = null;
+let previewRequest = 0;
 const ICONS = {
   globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.5 2.5 3.8 5.7 3.8 9s-1.3 6.5-3.8 9c-2.5-2.5-3.8-5.7-3.8-9s1.3-6.5 3.8-9z"/>',
   moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/>',
@@ -36,53 +56,6 @@ function icon(s) {
   const name = EMOJI_ICONS[String(s ?? "").replace(/\uFE0F/g, "")];
   return name ? svgIcon(name) : (s ?? "");
 }
-
-// Accesibilidad: tarjetas interactivas (role/tabindex/teclado) sin tocar la lógica
-function makeClickable(card, handler) {
-  card.addEventListener("click", handler);
-  card.setAttribute("role", "button");
-  card.setAttribute("tabindex", "0");
-  card.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); handler(); }
-  });
-}
-function setPressed(el, value) {
-  if (el && typeof el.setAttribute === "function") el.setAttribute("aria-pressed", String(value));
-}
-
-const SYSCTL_KEY_RE = /^[a-z0-9_.-]+$/;
-const SYSCTL_VALUE_RE = /^[A-Za-z0-9 _.,+-]{1,128}$/;
-
-function isValidSysctlKey(k) {
-  return typeof k === "string" && k.length <= 64 && SYSCTL_KEY_RE.test(k);
-}
-
-function isValidSysctlValue(v) {
-  return typeof v === "string" && SYSCTL_VALUE_RE.test(v);
-}
-
-// Valida un hostname para private_dns_specifier: solo caracteres alfanuméricos,
-// puntos y guiones (sin inyección shell), sin puntos dobles ni puntos en los
-// extremos, labels de 1-63 caracteres sin guiones al inicio/fin. Las IPs se
-// permiten porque la funcionalidad actual las soporta (perfil Cloudflare 1.1.1.1).
-function isValidDnsHostname(host) {
-  if (typeof host !== "string" || !host) return false;
-  if (host.length > 253) return false;
-  if (!/^[A-Za-z0-9.-]+$/.test(host)) return false;
-  if (host.includes("..") || host.startsWith(".") || host.endsWith(".")) return false;
-  const labels = host.split(".");
-  return labels.every((l) => l.length > 0 && l.length <= 63 && !l.startsWith("-") && !l.endsWith("-"));
-}
-
-function escapeHtml(s) {
-  return String(s ?? "").replace(/[&<>"']/g, (c) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-  }[c]));
-}
-
-// Carga el estado avanzado persistido (tcp_advanced.state) al iniciar la UI.
-// Solo acepta claves/valores válidos; así el render inicial muestra lo que se
-// reaplicará en el próximo boot y los overrides de preset respetan lo guardado.
 async function loadAdvancedState() {
   try {
     const r = await Bridge.exec(`cat ${STATE_DIR}/tcp_advanced.state 2>/dev/null || true`);
@@ -95,16 +68,12 @@ async function loadAdvancedState() {
       if (isValidSysctlKey(key) && isValidSysctlValue(value)) parsed[key] = value;
     });
     advancedState = parsed;
-  } catch (e) { /* modo simulado / sin root */ }
+  } catch (e) {  }
 }
 
 async function writeSysctl(key, value) {
   await Bridge.exec(`sh ${STATE_DIR}/backup.sh ensure ${key} && sysctl -w ${key}="${value}"`);
 }
-
-// Error de persistencia: la aplicación del sysctl fue correcta, pero el estado
-// no pudo guardarse para el próximo boot. Permite distinguir este caso del
-// fallo de aplicación en los catch de la UI.
 class PersistError extends Error {
   constructor(message) {
     super(message);
@@ -117,9 +86,6 @@ let persistChain = Promise.resolve();
 function enqueuePersist(entries) {
   const snapshot = entries.map(([k, v]) => [k, v]);
   const write = persistChain.then(() => atomicWriteState(snapshot));
-  // La cadena se recupera internamente para que las escrituras siguientes
-  // sigan ejecutándose en orden (M2), pero el error de ESTA escritura se
-  // propaga a quien la encoló.
   persistChain = write.catch(() => {});
   return write;
 }
@@ -136,9 +102,6 @@ async function atomicWriteState(entries) {
     throw new PersistError(`no se pudo persistir ${STATE_DIR}/tcp_advanced.state`);
   }
 }
-
-// Escribe la resolución del preset (preset=<id> + claves resueltas) de forma
-// atómica en tcp.state, que service.sh reaplica en cada arranque.
 async function writeTcpState(lines) {
   const quoted = lines.map((l) => `"${l}"`).join(" ");
   const cmd =
@@ -147,10 +110,6 @@ async function writeTcpState(lines) {
     `mv -f ${STATE_DIR}/.tcp_state.tmp ${STATE_DIR}/tcp.state`;
   await Bridge.exec(cmd);
 }
-
-// Escribe el detalle informativo de la resolución (tcp.resolution): qué se
-// aplicó, qué se omitió y por qué. Solo lo lee la WebUI; service.sh usa
-// tcp.state para el arranque.
 async function writeTcpResolution(lines) {
   const quoted = lines.map((l) => `"${l}"`).join(" ");
   const cmd =
@@ -160,98 +119,11 @@ async function writeTcpResolution(lines) {
   await Bridge.exec(cmd);
 }
 
-// Parsea el detalle de tcp.resolution en un objeto { preset, entries } donde
-// cada entry es { kind, key, value?, note? }. Formato por línea:
-//   preset=<id>
-//   applied:clave=valor        -> se aplicó y verificó
-//   fallback:clave=valor:orig  -> preferido no disponible, usado fallback
-//   avoid:clave                -> restringido por el preset (denylist)
-//   unsupported:clave          -> el kernel no tiene esa clave
-//   invalid:clave              -> clave/valor inválidos
-//   rejected:clave=valor       -> el kernel rechazó el valor
-function parseTcpResolution(content) {
-  const result = { preset: "", entries: [] };
-  for (const line of String(content).split("\n")) {
-    if (line.startsWith("preset=")) {
-      result.preset = line.slice("preset=".length).trim();
-      continue;
-    }
-    const match = line.match(/^(applied|fallback|loaded|enabled|avoid|unsupported|invalid|rejected):/);
-    if (!match) continue;
-    const kind = match[1];
-    const rest = line.slice(kind.length + 1);
-    if (kind === "applied" || kind === "rejected" || kind === "fallback" || kind === "loaded" || kind === "enabled") {
-      const eq = rest.indexOf("=");
-      const key = rest.slice(0, eq);
-      const restVal = rest.slice(eq + 1);
-      if (kind === "fallback" || kind === "loaded" || kind === "enabled") {
-        // fallback:clave=valor:preferido -> { key, value, note }
-        const colon = restVal.indexOf(":");
-        result.entries.push({
-          kind,
-          key,
-          value: colon >= 0 ? restVal.slice(0, colon) : restVal,
-          note: colon >= 0 ? restVal.slice(colon + 1) : ""
-        });
-      } else {
-        result.entries.push({ kind, key, value: restVal });
-      }
-    } else {
-      result.entries.push({ kind, key: rest });
-    }
-  }
-  return result;
-}
-
-// Muestra el detalle de la resolución en el panel desplegable de la sección
-// TCP y en el dashboard (sub-texto del preset). Si no hay nada omitido,
-// oculta el panel para no llenar la pantalla de ruido.
-function renderTcpResolution(resolution) {
-  const details = document.getElementById("tcpResolution");
-  const body = document.getElementById("tcpResolutionBody");
-  const sub = document.getElementById("dashPresetSub");
-  if (!details || !body) return;
-
-  const entries = Array.isArray(resolution) ? resolution : parseTcpResolution(resolution).entries;
-  // El fallback, el módulo cargado y el habilitado vía allowed sí aplicaron un
-  // valor; son notas explicativas, no omisiones. El resto se saltaron.
-  const notes = entries.filter((e) => e.kind === "fallback" || e.kind === "loaded" || e.kind === "enabled");
-  const omitted = entries.filter((e) => e.kind !== "applied" && e.kind !== "fallback" && e.kind !== "loaded" && e.kind !== "enabled");
-
-  if (sub) sub.textContent = omitted.length ? `${omitted.length} ${t("tcpResolutionOmitted")}` : "";
-
-  if (notes.length === 0 && omitted.length === 0) {
-    details.hidden = true;
-    return;
-  }
-  details.hidden = false;
-
-  const show = (e) => {
-    const isNote = e.kind === "fallback" || e.kind === "loaded" || e.kind === "enabled";
-    const iconEl = isNote ? "↪" : "✕";
-    const reason = t(`tcpResolution${e.kind}`, isNote ? { from: e.note, to: e.value } : null);
-    const keyEl = `<code>${escapeHtml(e.key)}</code>`;
-    return `<div class="res-line res-${e.kind}"><span class="res-icon">${iconEl}</span><span class="res-key">${keyEl}</span><span class="res-reason">${reason}</span></div>`;
-  };
-  body.innerHTML = [...notes, ...omitted].map(show).join("");
-}
-
-// Carga y muestra el detalle persistido (p. ej. al abrir la WebUI tras un
-// arranque, sin haber vuelto a aplicar el preset).
-async function loadTcpResolution() {
-  try {
-    const r = await Bridge.exec(`cat ${STATE_DIR}/tcp.resolution 2>/dev/null || true`);
-    renderTcpResolution(parseTcpResolution(r.stdout));
-  } catch (e) { /* sin estado previo */ }
-}
-
 function persistAdvancedState() {
   const entries = Object.entries(advancedState)
     .filter(([k, v]) => isValidSysctlKey(k) && isValidSysctlValue(v));
   return enqueuePersist(entries);
 }
-
-// --- Navegación ---
 function showTab(name) {
   document.querySelectorAll(".nav-item").forEach((el) => {
     const active = el.dataset.tab === name;
@@ -266,8 +138,6 @@ function showTab(name) {
 document.querySelectorAll(".nav-item").forEach((item) => {
   item.addEventListener("click", () => showTab(item.dataset.tab));
 });
-
-// --- Tema ---
 const themeToggle = document.getElementById("themeToggle");
 function applyTheme(mode) {
   document.documentElement.setAttribute("data-theme", mode);
@@ -281,8 +151,6 @@ themeToggle.addEventListener("click", () => {
   applyTheme(next);
   localStorage.setItem("netboost_theme", next);
 });
-
-// --- Idioma ---
 const langToggle = document.getElementById("langToggle");
 const langLabel = document.getElementById("langLabel");
 
@@ -300,6 +168,7 @@ function applyStaticTranslations() {
 }
 
 async function rerenderDynamicContent() {
+  hideTcpPreview();
   await loadDnsProfiles();
   await loadTcpPresets();
   await loadTcpCategories();
@@ -319,7 +188,7 @@ langToggle.addEventListener("click", async () => {
   I18n.setLang(next);
   applyStaticTranslations();
   await rerenderDynamicContent();
-  netPerfSetState(netPerfState);
+  setNetworkTestState(getNetworkTestState());
 });
 
 function showToast(msg) {
@@ -329,159 +198,6 @@ function showToast(msg) {
   Bridge.toast(msg);
   setTimeout(() => el.classList.remove("show"), 2200);
 }
-
-// --- DNS ---
-async function loadDnsProfiles() {
-  const list = document.getElementById("dnsList");
-  list.innerHTML = '<div class="skeleton"></div>'.repeat(4);
-  const res = await fetch("config/dns-profiles.json");
-  const profiles = await res.json();
-  list.innerHTML = "";
-
-  const offCard = document.createElement("div");
-  offCard.className = "card off ripple";
-  offCard.dataset.host = "off";
-  offCard.innerHTML = `<div class="emoji">${icon("🚫")}</div><div class="label">${t("dnsOff")}</div>`;
-  makeClickable(offCard, () => applyDnsOff(offCard));
-  list.appendChild(offCard);
-
-  profiles.forEach((p) => {
-    const card = document.createElement("div");
-    card.className = "card ripple";
-    card.dataset.host = p.host;
-    card.innerHTML = `<div class="emoji">${icon(p.icon)}</div><div class="label">${pick(p.name)}</div><div class="sub">${escapeHtml(p.host)}</div>`;
-    makeClickable(card, () => applyDns(p.host, card));
-    list.appendChild(card);
-  });
-
-  const customCard = document.createElement("div");
-  customCard.className = "card ripple";
-  customCard.dataset.custom = "1";
-  customCard.innerHTML = `<div class="emoji">${icon("⚙")}</div><div class="label">${t("custom")}</div><div class="sub">${t("dnsCustomPlaceholder")}</div>`;
-  makeClickable(customCard, () => {
-    const val = document.getElementById("customDns").value.trim();
-    if (val) applyDns(val, customCard);
-  });
-  list.appendChild(customCard);
-
-  await restoreDnsSelection();
-}
-
-// Lee el DNS privado REAL del dispositivo (private_dns_mode / private_dns_
-// specifier) y marca la tarjeta correspondiente, aunque lo haya configurado el
-// usuario desde los ajustes del teléfono y no desde NetBoost. Si el modo no es
-// legible (p. ej. modo simulado sin root), cae al último estado persistido.
-async function restoreDnsSelection() {
-  const customInput = document.getElementById("customDns");
-  try {
-    const modeR = await Bridge.exec("settings get global private_dns_mode");
-    const specR = await Bridge.exec("settings get global private_dns_specifier");
-    const mode = modeR.stdout.trim();
-    const spec = specR.stdout.trim();
-    if (mode === "off") {
-      markDnsHost("off", null);
-      return;
-    }
-    if (mode === "hostname") {
-      if (spec && spec !== "null") {
-        if (customInput && !document.querySelector(`#dnsList .card[data-host="${spec}"]`)) {
-          customInput.value = spec;
-        }
-        markDnsHost(spec, null);
-      } else {
-        markDnsSelected(null);
-      }
-      return;
-    }
-    if (mode && mode !== "null") {
-      markDnsSelected(null);
-      return;
-    }
-    const r = await Bridge.exec(`cat ${STATE_DIR}/dns.state 2>/dev/null || true`);
-    const saved = r.stdout.trim();
-    if (!saved) return;
-    if (saved !== "off" && customInput && !document.querySelector(`#dnsList .card[data-host="${saved}"]`)) {
-      customInput.value = saved;
-    }
-    markDnsHost(saved, null);
-  } catch (e) { /* modo simulado / sin root */ }
-}
-
-function markDnsSelected(cardEl) {
-  document.querySelectorAll("#dnsList .card").forEach((c) => {
-    c.classList.remove("selected");
-    setPressed(c, false);
-  });
-  cardEl?.classList.add("selected");
-  setPressed(cardEl, true);
-}
-
-// Marca la tarjeta correcta según el host aplicado: perfil, "off" o la
-// tarjeta personalizada (que muestra el host en su sub).
-function markDnsHost(host, cardEl) {
-  const candidates = [...document.querySelectorAll("#dnsList .card")]
-    .filter((c) => c.dataset.host && c.dataset.host === host);
-  if (candidates.length) {
-    markDnsSelected(candidates[0]);
-    return;
-  }
-  if (host === "off") {
-    markDnsSelected(document.querySelector("#dnsList .card.off"));
-    return;
-  }
-  const customCard = document.querySelector("#dnsList .card[data-custom]");
-  if (customCard) {
-    const sub = customCard.querySelector(".sub");
-    if (sub) sub.textContent = host;
-    markDnsSelected(customCard);
-  } else if (cardEl) {
-    markDnsSelected(cardEl);
-  }
-}
-
-async function applyDns(host, cardEl) {
-  if (!isValidDnsHostname(host)) {
-    showToast(t("toastDnsInvalid"));
-    return;
-  }
-  markDnsHost(host, cardEl);
-  const cmd = [
-    `mkdir -p ${STATE_DIR}`,
-    `sh ${STATE_DIR}/backup.sh ensure_dns`,
-    `settings put global private_dns_mode hostname`,
-    `settings put global private_dns_specifier ${host}`,
-    `echo "${host}" > ${STATE_DIR}/dns.state`
-  ].join(" && ");
-  try {
-    await Bridge.exec(cmd);
-    showToast(t("toastDnsApplied", { host }));
-  } catch (e) {
-    showToast(t("toastDnsError"));
-  }
-}
-
-async function applyDnsOff(cardEl) {
-  markDnsHost("off", cardEl);
-  const cmd = [
-    `mkdir -p ${STATE_DIR}`,
-    `sh ${STATE_DIR}/backup.sh ensure_dns`,
-    `settings put global private_dns_mode off`,
-    `echo "off" > ${STATE_DIR}/dns.state`
-  ].join(" && ");
-  try {
-    await Bridge.exec(cmd);
-    showToast(t("toastDnsOff"));
-  } catch (e) {
-    showToast(t("toastDnsOffError"));
-  }
-}
-
-document.getElementById("applyCustomDns").addEventListener("click", () => {
-  const val = document.getElementById("customDns").value.trim();
-  if (val) applyDns(val);
-});
-
-// --- TCP ---
 async function loadTcpPresets() {
   const list = document.getElementById("tcpList");
   list.innerHTML = '<div class="skeleton"></div>'.repeat(3);
@@ -496,14 +212,111 @@ async function loadTcpPresets() {
     card.dataset.preset = p.id;
     const ccAlgo = p.congestion_control?.preferred || "";
     card.innerHTML = `<div class="emoji">${icon(p.icon)}</div><div class="label">${pick(p.name)}</div>${ccAlgo ? `<div class="sub">${escapeHtml(ccAlgo)}</div>` : ""}`;
-    makeClickable(card, () => applyTcp(p, card));
+    makeClickable(card, () => showTcpPreview(p, card));
     list.appendChild(card);
   });
   await restoreTcpSelection();
 }
 
-// Lee tcp.state y marca el preset activo. El archivo guarda la resolución:
-// primera línea "preset=<id>", seguida de las claves aplicadas.
+function hideTcpPreview() {
+  previewRequest++;
+  previewPreset = null;
+  previewCard = null;
+  document.getElementById("tcpPreview").hidden = true;
+}
+
+function appendTcpPreviewRow(key, value, note) {
+  const row = document.createElement("div");
+  row.className = "tcp-preview-row";
+  const keyElement = document.createElement("span");
+  keyElement.className = "tcp-preview-key";
+  keyElement.textContent = key;
+  const meta = document.createElement("span");
+  meta.className = "tcp-preview-meta";
+  const valueElement = document.createElement("span");
+  valueElement.className = "tcp-preview-value";
+  valueElement.textContent = value;
+  meta.appendChild(valueElement);
+  if (note) {
+    const noteElement = document.createElement("span");
+    noteElement.className = "tcp-preview-note";
+    noteElement.textContent = note;
+    meta.appendChild(noteElement);
+  }
+  row.append(keyElement, meta);
+  document.getElementById("tcpPreviewBody").appendChild(row);
+}
+
+async function showTcpPreview(preset, card) {
+  if (tcpOpInFlight) return;
+  const request = ++previewRequest;
+  previewPreset = preset;
+  previewCard = card;
+  const section = document.getElementById("tcpPreview");
+  const body = document.getElementById("tcpPreviewBody");
+  const applyButton = document.getElementById("tcpPreviewApply");
+  section.hidden = false;
+  body.textContent = t("detecting");
+  applyButton.disabled = true;
+
+  try {
+    const cap = await probeCapabilities();
+    const available = await getAvailableCongestionAlgos();
+    if (request !== previewRequest) return;
+    const targetMap = { ...(preset.base_sysctl || {}), ...(preset.sysctl || {}) };
+    const avoided = new Set(preset.avoid || []);
+    const rows = [];
+
+    for (const key of avoided) {
+      if (Object.prototype.hasOwnProperty.call(targetMap, key)) {
+        rows.push({ key, value: targetMap[key], note: t("tcpPreviewAvoided") });
+        delete targetMap[key];
+      }
+    }
+
+    const cc = preset.congestion_control;
+    let ccValue = null;
+    let ccNote = "";
+    if (cc?.preferred && cap.ccEffective.includes(cc.preferred)) {
+      ccValue = cc.preferred;
+    } else if (cc?.preferred && available.includes(cc.preferred)) {
+      ccValue = cc.preferred;
+      ccNote = t("tcpPreviewNeedsEnable");
+    } else if (cc?.fallback && available.includes(cc.fallback)) {
+      ccValue = cc.fallback;
+      ccNote = t("tcpPreviewFallback", { from: cc.preferred });
+    }
+    if (ccValue) {
+      targetMap["net.ipv4.tcp_congestion_control"] = ccValue;
+    } else if (cc?.preferred) {
+      rows.push({
+        key: "net.ipv4.tcp_congestion_control",
+        value: cc.preferred,
+        note: t("tcpPreviewCcUnavailable")
+      });
+    }
+
+    for (const [key, configuredValue] of Object.entries(targetMap)) {
+      const value = key === "net.ipv4.tcp_congestion_control" ||
+        advancedState[key] === undefined || advancedState[key] === ""
+        ? String(configuredValue)
+        : advancedState[key];
+      const supported = await sysctlKeyExists(key);
+      let note = supported ? t("tcpPreviewSupported") : t("tcpPreviewUnsupported");
+      if (key === "net.ipv4.tcp_congestion_control" && ccNote) note = ccNote;
+      rows.push({ key, value, note });
+    }
+
+    if (request !== previewRequest) return;
+    body.replaceChildren();
+    rows.forEach(({ key, value, note }) => appendTcpPreviewRow(key, value, note));
+    applyButton.disabled = false;
+  } catch (error) {
+    if (request !== previewRequest) return;
+    body.textContent = t("toastTcpError");
+    applyButton.disabled = true;
+  }
+}
 async function restoreTcpSelection() {
   try {
     const r = await Bridge.exec(`cat ${STATE_DIR}/tcp.state 2>/dev/null || true`);
@@ -518,12 +331,8 @@ async function restoreTcpSelection() {
         setPressed(c, false);
       });
     }
-  } catch (e) { /* modo simulado / sin root */ }
+  } catch (e) {  }
 }
-
-// Extrae el id del preset de la primera línea "preset=<id>" de tcp.state.
-// Compatible con el formato viejo (v2.1.1, solo el id en una línea).
-// Devuelve "" si no hay ningún preset persistido.
 function extractPresetId(content) {
   const text = String(content);
   const line = text.split("\n").find((l) => l.startsWith("preset="));
@@ -539,11 +348,6 @@ function markTcpSelected(cardEl) {
   cardEl?.classList.add("selected");
   setPressed(cardEl, true);
 }
-
-// --- Capability Probe ---
-// Detecta qué puede hacer realmente el kernel y expone esa información al
-// resto del motor. La regla: "available" lista algoritmos compilados, pero
-// "allowed" restringe cuáles se pueden activar; solo la intersección importa.
 async function probeCapabilities() {
   const readList = async (path) => {
     try {
@@ -558,21 +362,14 @@ async function probeCapabilities() {
     : ccAvailable;
   return { ccAvailable, ccAllowed, ccEffective };
 }
-
-// La lista mostrada en el selector es "available" ∪ módulos cargables: lo que
-// el kernel proporciona, independientemente de tcp_allowed_congestion_control
-// (que puede estar restringido a un subconjunto). Al elegir un algoritmo, el
-// motor amplía "allowed" a todo lo disponible (ver ensureCCWritable).
 async function getAvailableCongestionAlgos() {
   const cap = await probeCapabilities();
   try {
     await discoverCCModules();
-  } catch (e) { /* sin acceso a los directorios de módulos */ }
+  } catch (e) {  }
   detectedAlgos = [...new Set([...cap.ccAvailable, ...ccModuleNames])].sort();
   return detectedAlgos;
 }
-
-// Directorios donde los kernels Android guardan los módulos tcp_*.ko
 const CC_MODULE_GLOBS = [
   "/system/lib/modules/tcp_*.ko*",
   "/vendor/lib/modules/tcp_*.ko*",
@@ -585,21 +382,14 @@ const CC_MODULE_GLOBS = [
 ];
 let ccModuleNames = [];
 
-// Lista los algoritmos de congestión que el kernel puede cargar como módulo
-// aunque aún no estén cargados. Salida: un nombre de algoritmo por línea.
 async function discoverCCModules() {
   const globs = CC_MODULE_GLOBS.join(" ");
-  const r = await Bridge.exec(
+  const result = await Bridge.exec(
     `for f in ${globs}; do case "$f" in *tcp_*.ko*) [ -e "$f" ] || continue; a="\${f##*/}"; a="\${a%.ko*}"; echo "\${a#tcp_}";; esac; done; true`
   );
-  ccModuleNames = [...new Set(String(r.stdout).trim().split(/\s+/).filter(Boolean))];
+  ccModuleNames = [...new Set(String(result.stdout).trim().split(/\s+/).filter(Boolean))];
   return ccModuleNames;
 }
-
-// Verifica que una clave sysctl exista y sea legible antes de intentar
-// escribirla. Evita fallos silenciosos en kernels que no la implementan.
-// El resultado se cachea para que el arranque de la UI haga un único probe
-// en lote y el resto del motor consulte el mapa sin repetir llamadas shell.
 let sysctlSupport = {};
 
 async function sysctlKeyExists(key) {
@@ -612,11 +402,6 @@ async function sysctlKeyExists(key) {
   }
   return sysctlSupport[key];
 }
-
-// Probe en lote de soporte de claves: comprueba todas las claves del catálogo
-// y de los presets (incluida la base universal net.core.*) en una sola
-// llamada de shell y guarda el resultado en sysctlSupport. Cada línea de
-// salida es "1:clave" (soportada) o "0:clave" (el kernel no la implementa).
 async function probeSysctlSupport() {
   const keys = new Set(["net.ipv4.tcp_congestion_control"]);
   if (optionsSchema?.options) {
@@ -641,14 +426,8 @@ async function probeSysctlSupport() {
       const m = line.match(/^([01]):(.+)$/);
       if (m) sysctlSupport[m[2]] = m[1] === "1";
     });
-  } catch (e) { /* el probe es informativo; no bloquea el arranque */ }
+  } catch (e) {  }
 }
-
-// Intenta cargar el módulo de un algoritmo de congestión que el kernel
-// compila como módulo (p.ej. tcp_bbr en GKI: CONFIG_TCP_CONG_BBR=m, o
-// tcp_cubic/tcp_westwood en kernels custom). Busca en los directorios de
-// módulos habituales (dlkm, vendor, sistema). Si el módulo no existe, el
-// comando no hace nada y el motor usa el fallback.
 async function tryLoadCCModule(algo) {
   const mod = `tcp_${algo}`;
   const cmd =
@@ -662,15 +441,8 @@ async function tryLoadCCModule(algo) {
     `[ -e "$p" ] && { insmod "$p" 2>/dev/null && break; }; done); true`;
   try {
     await Bridge.exec(cmd);
-  } catch (e) { /* kernel sin modprobe/insmod */ }
+  } catch (e) { }
 }
-
-// Intenta que un algoritmo de congestión sea seleccionable:
-//  1. Si está en tcp_available_congestion_control pero tcp_allowed_congestion_
-//     control lo bloquea (algunos kernels restringen la lista allowed a un
-//     subconjunto), amplía allowed a todo lo disponible.
-//  2. Si ni siquiera está en available, intenta cargar su módulo tcp_<algo>.ko.
-// Devuelve { ok, how } con how = "loaded" | "enabled" según el mecanismo.
 async function ensureCCWritable(algo) {
   let cap = await probeCapabilities();
   if (cap.ccEffective.includes(algo)) return { ok: true, how: "ok" };
@@ -683,16 +455,12 @@ async function ensureCCWritable(algo) {
   if (cap.ccAvailable.includes(algo) && !cap.ccAllowed.includes(algo)) {
     try {
       await writeSysctl("net.ipv4.tcp_allowed_congestion_control", cap.ccAvailable.join(" "));
-    } catch (e) { /* la lista allowed no es ampliable en este kernel */ }
+    } catch (e) {  }
     cap = await probeCapabilities();
   }
   if (cap.ccEffective.includes(algo)) return { ok: true, how: loaded ? "loaded" : "enabled" };
   return { ok: false, how: null };
 }
-
-// Resuelve el algoritmo de congestión del preset: preferido, o activa el
-// preferido/fallback (cargando módulo o ampliando allowed). kind =
-// "preferred" | "enabled" | "loaded" | "fallback" | null.
 async function resolveCC(cc, initialCap) {
   if (!cc) return { algo: null, kind: null };
   const cap = initialCap || (await probeCapabilities());
@@ -705,10 +473,6 @@ async function resolveCC(cc, initialCap) {
   }
   return { algo: null, kind: null };
 }
-
-// Fase 2 (P2): evita operaciones TCP concurrentes (doble clic en presets o un
-// preset junto a una opción avanzada a la vez). Mientras una está en marcha,
-// las demás se ignoran; el flag se libera siempre gracias al finally.
 let tcpOpInFlight = false;
 
 async function applyTcp(preset, cardEl) {
@@ -724,6 +488,7 @@ async function applyTcp(preset, cardEl) {
 }
 
 async function applyTcpInner(preset, cardEl) {
+  hideTcpPreview();
   markTcpSelected(cardEl);
 
   const presetName = pick(preset.name);
@@ -737,15 +502,8 @@ async function applyTcpInner(preset, cardEl) {
   if (resolvedCC && isValidSysctlValue(resolvedCC)) {
     targetMap["net.ipv4.tcp_congestion_control"] = resolvedCC;
   }
-
-  // Transparencia: registramos qué se aplicó, qué se omitió y por qué, para
-  // mostrarlo en el panel de resolución y persistirlo en tcp.resolution.
   const resolution = [];
   const avoidKeys = preset.avoid || [];
-
-  // El algoritmo preferido no está disponible: el motor usó el fallback, cargó
-  // el módulo del preferido (p.ej. tcp_bbr en GKI), o amplió la lista allowed
-  // para habilitarlo (algunos kernels la restringen a un subconjunto).
   if (cc && resolvedCC && ccRes.kind === "fallback") {
     resolution.push({ kind: "fallback", key: "net.ipv4.tcp_congestion_control", value: resolvedCC, note: cc.preferred });
   } else if (cc && resolvedCC && ccRes.kind === "loaded") {
@@ -753,16 +511,11 @@ async function applyTcpInner(preset, cardEl) {
   } else if (cc && resolvedCC && ccRes.kind === "enabled") {
     resolution.push({ kind: "enabled", key: "net.ipv4.tcp_congestion_control", value: resolvedCC, note: cc.preferred });
   }
-
-  // Claves de la denylist del preset: nunca se intentan (restricción).
   avoidKeys.forEach((k) => {
     if (Object.prototype.hasOwnProperty.call(preset.sysctl, k)) {
       resolution.push({ kind: "avoid", key: k });
     }
   });
-
-  // Restricciones explícitas: el motor nunca aplica las claves de la denylist
-  // del preset, aunque estén presentes en su sysctl. Previene tweaks dañinos.
   avoidKeys.forEach((k) => { delete targetMap[k]; });
 
   const appliedMap = {};
@@ -772,9 +525,6 @@ async function applyTcpInner(preset, cardEl) {
   try {
     await Bridge.exec(`mkdir -p ${STATE_DIR}`);
     for (const [key, value] of Object.entries(targetMap)) {
-      // El control de congestión es responsabilidad del preset: su algoritmo
-      // resuelto (resolvedCC) tiene prioridad absoluta y no puede ser
-      // sustituido por el override manual que el selector hubiera dejado.
       const isCC = key === "net.ipv4.tcp_congestion_control";
       const override = (isCC || (advancedState[key] === undefined || advancedState[key] === ""))
         ? String(value)
@@ -806,9 +556,6 @@ async function applyTcpInner(preset, cardEl) {
       }
     }
     try {
-      // Persiste la RESOLUCIÓN: el preset elegido y exactamente qué claves y
-      // valores aceptó el kernel. service.sh reaplica línea a línea este
-      // archivo, sin re-resolver, de modo que el boot reproduce la decisión.
       const lines = [`preset=${preset.id}`];
       for (const [key, value] of Object.entries(appliedMap)) {
         if (isValidSysctlKey(key) && isValidSysctlValue(value)) lines.push(`${key}=${value}`);
@@ -817,9 +564,6 @@ async function applyTcpInner(preset, cardEl) {
     } catch (e) {
       persistFailed = true;
     }
-
-    // Guarda el detalle de la resolución para que el panel y el dashboard
-    // expliquen qué ocurrió con cada parámetro (transparencia, Fase 2).
     try {
       const detailLines = [`preset=${preset.id}`];
       for (const r of resolution) {
@@ -831,13 +575,7 @@ async function applyTcpInner(preset, cardEl) {
         else if (r.kind === "rejected") detailLines.push(`rejected:${r.key}=${r.value}`);
       }
       await writeTcpResolution(detailLines);
-    } catch (e) { /* la resolución detallada es informativa */ }
-
-    // El preset tomó control del control de congestión SOLO cuando la resolución
-    // registra la clave como "applied" (escritura exitosa + verificación que
-    // coincide con el algoritmo resuelto). Si la escritura falló o el kernel
-    // devolvió otro valor (H1), el preset NO tomó el control: se conserva el
-    // override manual y el estado persistente tal cual.
+    } catch (e) {  }
     if (resolution.some((r) => r.key === "net.ipv4.tcp_congestion_control" && r.kind === "applied") &&
         Object.prototype.hasOwnProperty.call(advancedState, "net.ipv4.tcp_congestion_control")) {
       delete advancedState["net.ipv4.tcp_congestion_control"];
@@ -866,8 +604,6 @@ async function applyTcpInner(preset, cardEl) {
     showToast(t("toastTcpError"));
   }
 }
-
-// --- TCP avanzado: categorías de opciones individuales ---
 const optInstances = {};
 const optMeta = {};
 let optionsSchema = null;
@@ -875,10 +611,6 @@ let advancedState = {};
 
 function optKeys(opt) {
   return opt.sysctls || [opt.sysctl];
-}
-
-function normalizeSpace(s) {
-  return String(s ?? "").trim().replace(/\s+/g, " ");
 }
 
 function registerInstance(optId, el, type, extra = {}) {
@@ -984,9 +716,6 @@ async function applyOptionInner(optId, opt, value) {
     return;
   }
   try {
-    // Control de congestión: si el algoritmo elegido no está activo, se
-    // intenta activarlo (cargar su módulo o ampliar tcp_allowed_congestion_
-    // control) antes de escribir la clave.
     if (opt.dynamic && value) {
       const r = await ensureCCWritable(value);
       if (!r.ok) {
@@ -1023,9 +752,6 @@ async function applyOptionInner(optId, opt, value) {
       : t("toastOptError", { name: optName }));
   }
 }
-
-// Nota que se añade bajo una opción cuando su clave sysctl no existe en este
-// kernel. Muestra el CONFIG que falta y las claves concretas no soportadas.
 function unsupportedNote(opt, keys) {
   const note = document.createElement("div");
   note.className = "option-unsupported-note";
@@ -1213,15 +939,11 @@ async function loadTcpCategories() {
   await loadAdvancedState();
   const res = await fetch("config/tcp-options.json");
   optionsSchema = await res.json();
-
-  // Sonda una única vez qué claves existen en este kernel (todas las del
-  // catálogo y los presets). El resultado se cachea en sysctlSupport y sirve
-  // para marcar/ocultar opciones no soportadas y para decidir el applyTcp.
   await probeSysctlSupport();
 
   try {
     await getAvailableCongestionAlgos();
-  } catch (e) { /* kernel no disponible en modo simulado */ }
+  } catch (e) {  }
 
   globalContainer.innerHTML = "";
   const globalOptId = Object.keys(optionsSchema.options).find((id) => optionsSchema.options[id].global);
@@ -1245,8 +967,6 @@ async function loadTcpCategories() {
     }
   }
 }
-
-// --- Dashboard ---
 function setStat(id, value, empty = false) {
   const el = document.getElementById(id);
   if (!el) return;
@@ -1274,12 +994,12 @@ async function refreshDashboard() {
       ? t("dnsOffValue")
       : (dnsRaw && dnsRaw !== "null" ? dnsRaw : t("dnsNotSet"));
     setStat("dashDnsValue", dnsLabel, dnsLabel === t("dnsNotSet"));
-  } catch (e) { /* mantiene dashUnknown */ }
+  } catch (e) {  }
   try {
     const cc = await Bridge.exec("sysctl -n net.ipv4.tcp_congestion_control");
     const ccValue = cc.stdout.trim();
     setStat("dashCcValue", ccValue || t("dashUnknown"), !ccValue);
-  } catch (e) { /* mantiene dashUnknown */ }
+  } catch (e) {  }
   try {
     const state = await Bridge.exec(`cat ${STATE_DIR}/tcp.state 2>/dev/null || true`);
     const id = extractPresetId(state.stdout);
@@ -1311,186 +1031,14 @@ async function refreshDashboard() {
 document.getElementById("gotoTcp")?.addEventListener("click", () => showTab("tcp"));
 document.getElementById("gotoDns")?.addEventListener("click", () => showTab("dns"));
 
-// --- Rendimiento de red (detector real, FASE 2) ---
-// Comunicación vía Bridge.exec (ksu.exec en shell root). No se asume ninguna
-// herramienta externa: ping (toybox, siempre presente) mide latencia/jitter;
-// download/upload solo se miden si `curl` existe, contra endpoints FIJOS
-// definidos aquí (nunca entrada del usuario). Toda métrica que no pueda
-// medirse de forma fiable se muestra como no disponible.
-const NETPERF_PING_TARGET = "1.1.1.1";
-const NETPERF_DOWNLOAD_URL = "https://speed.cloudflare.com/__down?bytes=10000000";
-const NETPERF_UPLOAD_URL = "https://speed.cloudflare.com/__up";
-const NETPERF_UPLOAD_SIZE = 3;
-const NETPERF_JS_TIMEOUT_MS = 35000;
-
-const netPerfRunBtn = document.getElementById("netPerfRun");
-const netPerfRunLabel = document.getElementById("netPerfRunLabel");
-const netPerfEmpty = document.getElementById("netPerfEmpty");
-const netPerfTesting = document.getElementById("netPerfTesting");
-const netPerfResults = document.getElementById("netPerfResults");
-const netPerfDone = document.getElementById("netPerfDone");
-const netPerfError = document.getElementById("netPerfError");
-let netPerfState = "empty";
-let netPerfLastResults = null;
-let netPerfAbortTimer = null;
-
-function netPerfFormat(value) {
-  return String(Number(value).toFixed(1));
-}
-
-function netPerfRenderValues(results) {
-  const set = (id, value, unitKey) => {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.textContent = value == null ? t("networkUnavailable") : `${netPerfFormat(value)} ${t(unitKey)}`;
-  };
-  set("netPerfDownload", results.download, "networkMbps");
-  set("netPerfUpload", results.upload, "networkMbps");
-  set("netPerfPing", results.ping, "networkMs");
-  set("netPerfJitter", results.jitter, "networkMs");
-}
-
-function netPerfSetState(state, opts = {}) {
-  netPerfState = state;
-  netPerfEmpty.hidden = state !== "empty";
-  netPerfTesting.hidden = state !== "testing";
-  netPerfResults.hidden = state !== "result";
-  netPerfDone.hidden = state !== "result";
-  netPerfError.hidden = state !== "error";
-  netPerfRunBtn.disabled = state === "testing";
-  if (netPerfRunLabel) {
-    netPerfRunLabel.textContent = t((state === "result" || state === "error") ? "networkRetest" : "networkTestSpeed");
-  }
-  if (state === "error") netPerfError.textContent = opts.errorText || t("networkError");
-  if (state === "result" && netPerfLastResults) netPerfRenderValues(netPerfLastResults);
-}
-
-async function netPerfExecSafe(cmd) {
-  try {
-    const r = await Bridge.exec(cmd);
-    return r.stdout;
-  } catch (e) {
-    return "";
-  }
-}
-
-// Parsea la salida de ping (toybox/busybox/BSD): extrae cada "time=NN.N ms".
-// Devuelve { ping, jitter } o null si no hubo ninguna respuesta real.
-function netPerfParsePing(stdout) {
-  const times = [...String(stdout).matchAll(/time=([0-9]+(?:\.[0-9]+)?)\s*ms/g)]
-    .map((m) => parseFloat(m[1]))
-    .filter((n) => Number.isFinite(n) && n >= 0);
-  if (!times.length) return null;
-  const avg = times.reduce((a, b) => a + b, 0) / times.length;
-  let jitter = 0;
-  if (times.length > 1) {
-    let sum = 0;
-    for (let i = 1; i < times.length; i++) sum += Math.abs(times[i] - times[i - 1]);
-    jitter = sum / (times.length - 1);
-  }
-  return { ping: avg, jitter };
-}
-
-// Parsea la salida de curl "-w '%{http_code} %{speed_*}'": exige HTTP 200 y
-// devuelve Mbps (speed en bytes/s * 8 / 1e6), o null si no es fiable.
-function netPerfParseCurl(stdout) {
-  const parts = String(stdout).trim().split(/\s+/);
-  if (parts.length < 2 || parts[0] !== "200") return null;
-  const speed = parseFloat(parts[1]);
-  if (!Number.isFinite(speed) || speed <= 0) return null;
-  return (speed * 8) / 1e6;
-}
-
-// Detector real. Devuelve { ping, jitter, download, upload } con números o
-// null (no disponible). Nunca inventa valores.
-async function netPerfRunTest() {
-  const pingOut = await netPerfExecSafe(
-    `ping -c 5 -W 1 -i 0.2 ${NETPERF_PING_TARGET} 2>&1`
-  );
-  const pingData = netPerfParsePing(pingOut);
-
-  let download = null;
-  let upload = null;
-  const tool = (await netPerfExecSafe(`(command -v curl || true) 2>/dev/null`)).trim();
-  if (tool) {
-    const dlOut = await netPerfExecSafe(
-      `curl -s -L --max-time 12 -o /dev/null -w '%{http_code} %{speed_download}' '${NETPERF_DOWNLOAD_URL}' 2>/dev/null`
-    );
-    download = netPerfParseCurl(dlOut);
-
-    const upOut = await netPerfExecSafe(
-      `TMP=/data/local/tmp/netboost_up.$$.bin; ` +
-      `dd if=/dev/zero of=$TMP bs=1M count=${NETPERF_UPLOAD_SIZE} 2>/dev/null; ` +
-      `curl -s --max-time 12 -o /dev/null -w '%{http_code} %{speed_upload}' -X POST --data-binary @$TMP '${NETPERF_UPLOAD_URL}' 2>/dev/null; ` +
-      `rm -f $TMP`
-    );
-    upload = netPerfParseCurl(upOut);
-  }
-
-  return {
-    ping: pingData?.ping ?? null,
-    jitter: pingData?.jitter ?? null,
-    download,
-    upload
-  };
-}
-
-netPerfRunBtn.addEventListener("click", async () => {
-  if (netPerfState === "testing") return;
-  netPerfSetState("testing");
-  clearTimeout(netPerfAbortTimer);
-  const timedOut = new Promise((_, reject) => {
-    netPerfAbortTimer = setTimeout(() => reject(new Error("timeout")), NETPERF_JS_TIMEOUT_MS);
-  });
-  try {
-    const results = await Promise.race([netPerfRunTest(), timedOut]);
-    clearTimeout(netPerfAbortTimer);
-    netPerfLastResults = results;
-    const anyReal = [results.ping, results.jitter, results.download, results.upload]
-      .some((v) => v != null);
-    netPerfSetState(anyReal ? "result" : "error");
-  } catch (e) {
-    clearTimeout(netPerfAbortTimer);
-    netPerfSetState("error", { errorText: t("networkTimeout") });
+document.getElementById("refreshStatus").addEventListener("click", refreshStatus);
+initNetworkTest();
+document.getElementById("tcpPreviewCancel").addEventListener("click", hideTcpPreview);
+document.getElementById("tcpPreviewApply").addEventListener("click", () => {
+  if (previewPreset && !document.getElementById("tcpPreviewApply").disabled) {
+    applyTcp(previewPreset, previewCard);
   }
 });
-
-netPerfSetState("empty");
-
-// --- Estado ---
-function renderStatusRow(label, value) {
-  const row = document.createElement("div");
-  row.className = "status-row";
-  row.innerHTML = `<span class="status-row-label">${escapeHtml(label)}</span><span class="status-row-value">${escapeHtml(value)}</span>`;
-  return row;
-}
-
-async function refreshStatus() {
-  const list = document.getElementById("statusList");
-  const spinner = document.getElementById("statusSpinner");
-  if (spinner) spinner.hidden = false;
-  list.innerHTML = "";
-  try {
-    const mode = await Bridge.exec("settings get global private_dns_mode");
-    const dns = await Bridge.exec("settings get global private_dns_specifier");
-    const cong = await Bridge.exec("sysctl -n net.ipv4.tcp_congestion_control");
-    const modeRaw = mode.stdout.trim();
-    const dnsRaw = dns.stdout.trim();
-    const dnsLabel = modeRaw === "off"
-      ? t("dnsOffValue")
-      : (dnsRaw && dnsRaw !== "null" ? dnsRaw : t("dnsNotSet"));
-    list.appendChild(renderStatusRow(t("statusDnsLabel"), dnsLabel));
-    list.appendChild(renderStatusRow(t("statusCcLabel"), cong.stdout.trim() || t("dashUnknown")));
-    list.appendChild(renderStatusRow(
-      t("statusBridgeLabel"),
-      Bridge.isNative ? t("statusBridgeNative") : t("statusBridgeSimulated")
-    ));
-  } catch (e) {
-    list.innerHTML = `<div class="status-error">${t("statusError")}</div>`;
-  }
-  if (spinner) spinner.hidden = true;
-}
-document.getElementById("refreshStatus").addEventListener("click", refreshStatus);
 
 applyStaticTranslations();
 showTab("dashboard");

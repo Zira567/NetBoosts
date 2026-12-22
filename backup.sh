@@ -1,17 +1,8 @@
 #!/system/bin/sh
-# NetBoost - utilidades compartidas: respaldo y restauración de valores sysctl.
-# Guarda el valor original del dispositivo antes de la primera modificación para
-# poder restaurarlo en la desinstalación (M1). También valida claves y valores
-# para que nunca se genere ni se aplique un "key=" vacío (M4).
-# El directorio de estado coincide con el del script: el módulo guarda sus
-# archivos junto a service.sh/uninstall.sh. Se deriva de $0 para funcionar
-# con cualquier ID de módulo (netboost y también rutas simuladas del harness).
 STATE_DIR=${0%/*}
 BACKUP_FILE="$STATE_DIR/sysctl_backup.state"
 DNS_BACKUP_FILE="$STATE_DIR/dns_backup.state"
 
-# Captura el valor original de un sysctl antes de la primera modificación.
-# Solo guarda claves válidas y valores no vacíos (nunca "clave=").
 ensure() {
   local KEY VALUE
   KEY="$1"
@@ -25,9 +16,6 @@ ensure() {
   printf '%s=%s\n' "$KEY" "$VALUE" >> "$BACKUP_FILE"
 }
 
-# Captura el estado original de DNS antes de la primera modificación.
-# Guarda private_dns_mode y private_dns_specifier tal cual estaban; si un valor
-# no estaba definido se guarda como "null" para poder limpiarlo al desinstalar.
 ensure_dns() {
   local MODE SPEC
   mkdir -p "$STATE_DIR"
@@ -39,8 +27,6 @@ ensure_dns() {
   printf 'private_dns_mode=%s\nprivate_dns_specifier=%s\n' "${MODE:-null}" "${SPEC:-null}" >> "$DNS_BACKUP_FILE"
 }
 
-# Restaura el estado DNS original desde el respaldo. "null" significa que el
-# valor no estaba definido originalmente y se limpia con settings delete.
 restore_dns() {
   local MODE SPEC
   [ -f "$DNS_BACKUP_FILE" ] || return 1
@@ -64,7 +50,6 @@ restore_dns() {
   return 0
 }
 
-# Valida clave y valor y aplica el sysctl. Ignora entradas inválidas/vacías.
 apply_sysctl() {
   local KEY VALUE
   KEY="$1"
@@ -75,7 +60,6 @@ apply_sysctl() {
   sysctl -w "$KEY=$VALUE"
 }
 
-# Restaura todos los valores originales capturados.
 restore() {
   local KEY VALUE
   [ -f "$BACKUP_FILE" ] || return 0
@@ -86,7 +70,6 @@ restore() {
   done < "$BACKUP_FILE"
 }
 
-# Devuelve 0 si la clave ya tiene un valor original respaldado.
 has_backup() {
   local KEY
   KEY="$1"
