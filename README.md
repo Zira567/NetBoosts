@@ -18,7 +18,7 @@ NetBoost is an Android root module for Magisk, KernelSU, and APatch. It provides
 
 ## Installation
 
-1. Download `NetBoost-v2.5.2.zip`.
+1. Download `NetBoost-v2.5.3.zip`.
 2. Install it through your module manager.
 3. Reboot the device.
 4. Open NetBoost from the module list.

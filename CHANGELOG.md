@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.5.3] - 2026-12-22
+
+### Added
+- Preview planned TCP preset changes and kernel support before applying.
+- Split the WebUI into focused JavaScript modules and add automated tests.
+
+### Changed
+- Simplified and updated the README.
+
 ## [2.5.2] - 2026-08-16
 
 ### Fixed

@@ -1,7 +1,7 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
 
-ui_print "- Instalando NetBoost v2.5.2"
+ui_print "- Instalando NetBoost v2.5.3"
 
 chmod 0755 "$MODDIR/service.sh" "$MODDIR/uninstall.sh" "$MODDIR/backup.sh" 2>/dev/null
 
