@@ -109,6 +109,18 @@
         </div>
         <div id="tcpList" class="card-grid"></div>
 
+        <section id="tcpPreview" class="category tcp-preview" hidden aria-live="polite">
+          <div class="tcp-preview-head">
+            <h3 class="section-title" data-i18n="tcpPreviewTitle">Vista previa del preset</h3>
+            <p class="panel-sub" data-i18n="tcpPreviewDescription">Revisa los cambios previstos. Esta vista no modifica el dispositivo.</p>
+          </div>
+          <div id="tcpPreviewBody" class="category-body"></div>
+          <div class="tcp-preview-actions">
+            <button id="tcpPreviewCancel" class="btn btn-ghost ripple" data-i18n="cancel">Cancelar</button>
+            <button id="tcpPreviewApply" class="btn ripple" data-i18n="tcpPreviewApply">Aplicar preset</button>
+          </div>
+        </section>
+
         <details id="tcpResolution" class="category tcp-resolution" hidden>
           <summary>
             <span class="cat-icon">🔍</span>

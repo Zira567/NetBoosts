@@ -1,10 +1,6 @@
 #!/sbin/sh
-#################
-# Initialization
-#################
 umask 022
 
-# echo before loading util_functions
 ui_print() { $BOOTMODE && echo "$1" || echo -e "$1"; }
 
 require_new_magisk() {
@@ -14,9 +10,6 @@ require_new_magisk() {
   exit 1
 }
 
-#########################
-# Load util_functions.sh
-#########################
 OUTFD=$2
 ZIPFILE=$3
 mount /data 2>/dev/null

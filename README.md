@@ -7,7 +7,7 @@ The interface runs inside the manager's own WebView — there is no local HTTP s
 ## Features
 
 - **Private DNS** — choose a DoT provider (Cloudflare, Google, AdGuard, NextDNS, Quad9, OpenDNS) or enter a custom host. Changes use Android's standard mechanism (`settings put global private_dns_specifier`) and the interface reflects the DNS actually configured on the device.
-- **TCP presets** — Balanced, Aggressive, Conservative and Gaming profiles that adjust `sysctl` parameters in real time. Each preset resolves against the kernel: it loads the preferred congestion algorithm when available and falls back to `cubic` otherwise.
+- **TCP presets** — Balanced, Aggressive, Conservative and Gaming profiles that adjust `sysctl` parameters in real time. Review the planned settings and kernel support in a preview before applying. Each preset resolves against the kernel: it loads the preferred congestion algorithm when available and falls back to `cubic` otherwise.
 - **Advanced options** — individual settings grouped by category (performance, latency, stability, advanced), validated against what the kernel actually accepts, with disabled options explaining which kernel `CONFIG` is missing.
 - **Transparency** — after applying a preset, a panel shows exactly what was applied, what was skipped and why (unsupported key, blocked by the preset, value rejected, etc.).
 - **Bilingual** — the interface is available in Spanish and English, switchable from the top bar; the language is remembered between sessions.
@@ -27,7 +27,7 @@ The interface runs inside the manager's own WebView — there is no local HTTP s
 ## Usage
 
 - **DNS tab** — select a provider card or toggle private DNS off. A custom host can be typed into the field at the end of the list.
-- **TCP tab** — pick a preset and apply it, or fine-tune individual options under the advanced categories.
+- **TCP tab** — preview a preset and confirm before applying it, or fine-tune individual options under the advanced categories.
 - **Status tab** — read the current DNS host and TCP congestion control as reported by the device.
 - **Dashboard** — at-a-glance summary of the applied DNS, preset and congestion control.
 
@@ -55,7 +55,23 @@ NetBoost/
     ├── config/                    DNS profiles, TCP presets and options
     ├── css/
     └── js/
+        ├── app.js                Application entry point and TCP logic
+        ├── core.js               Shared validation and UI helpers
+        ├── dns.js                Private DNS management
+        ├── status.js             Current-device status
+        ├── network.js            Network performance testing
+        └── tcp-resolution.js     TCP application resolution reporting
 ```
+
+## Testing
+
+Run the repository tests with:
+
+```sh
+npm test
+```
+
+The suite checks the JSON configuration and exercises backup/restoration with mocked `sysctl` and `settings` commands.
 
 ## License
 
@@ -74,7 +90,7 @@ La interfaz se ejecuta dentro del propio WebView del manager — sin servidor HT
 ## Características
 
 - **DNS privado** — elige un proveedor DoT (Cloudflare, Google, AdGuard, NextDNS, Quad9, OpenDNS) o escribe un host personalizado. Los cambios usan el mecanismo estándar de Android (`settings put global private_dns_specifier`) y la interfaz refleja el DNS realmente configurado en el dispositivo.
-- **Presets TCP** — perfiles Balanceado, Agresivo, Conservador y Gaming que ajustan los parámetros `sysctl` en tiempo real. Cada preset se resuelve contra el kernel: carga el algoritmo de congestión preferido cuando está disponible y cae a `cubic` en caso contrario.
+- **Presets TCP** — perfiles Balanceado, Agresivo, Conservador y Gaming que ajustan los parámetros `sysctl` en tiempo real. Revisa los cambios previstos y el soporte del kernel antes de aplicarlos. Cada preset se resuelve contra el kernel: carga el algoritmo de congestión preferido cuando está disponible y cae a `cubic` en caso contrario.
 - **Ajustes avanzados** — opciones individuales agrupadas por categoría (rendimiento, latencia, estabilidad, avanzado), validadas contra lo que el kernel acepta realmente, con las opciones no soportadas desactivadas y explicando qué `CONFIG` del kernel falta.
 - **Transparencia** — al aplicar un preset, un panel muestra exactamente qué se aplicó, qué se omitió y por qué (clave no soportada, restringida por el preset, valor rechazado, etc.).
 - **Bilingüe** — la interfaz está disponible en español e inglés, conmutable desde la barra superior; el idioma se recuerda entre sesiones.
@@ -94,7 +110,7 @@ La interfaz se ejecuta dentro del propio WebView del manager — sin servidor HT
 ## Uso
 
 - **Pestaña DNS** — selecciona una tarjeta de proveedor o desactiva el DNS privado. Un host personalizado puede escribirse en el campo al final de la lista.
-- **Pestaña TCP** — elige un preset y aplícalo, o ajusta opciones individuales en las categorías avanzadas.
+- **Pestaña TCP** — previsualiza un preset y confirma antes de aplicarlo, o ajusta opciones individuales en las categorías avanzadas.
 - **Pestaña Estado** — consulta el host de DNS y el control de congestión TCP actuales según los reporta el dispositivo.
 - **Panel principal** — resumen de un vistazo del DNS, el preset y el control de congestión aplicados.
 

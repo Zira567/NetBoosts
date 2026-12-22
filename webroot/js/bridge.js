@@ -1,26 +1,13 @@
-/**
- * NetBoost - Puente con la API nativa de KernelSU/WebUI X
- *
- * IMPORTANTE: Este módulo NO usa un servidor Node.js ni un puerto local.
- * Todo se ejecuta como archivos estáticos dentro de /webroot, cargados
- * directamente por el WebView del manager (KernelSU, o Magisk/APatch a
- * través de una app compatible como "KsuWebUI"). Los comandos de shell
- * se ejecutan mediante el objeto global `ksu` que el propio manager
- * inyecta en la página — no hay ningún enlace externo ni HTTP de por medio.
- */
+
 
 const Bridge = (() => {
   let callbackCounter = 0;
   const isNative = typeof window.ksu !== "undefined";
 
-  /**
-   * Ejecuta un comando de shell root y devuelve una Promise
-   * con { errno, stdout, stderr }.
-   */
+
   function exec(cmd) {
     return new Promise((resolve, reject) => {
       if (!isNative) {
-        // Modo de desarrollo (navegador normal, sin manager root)
         console.warn("[NetBoost] ksu no disponible, modo simulado:", cmd);
         resolve({ errno: 0, stdout: "", stderr: "(simulado - sin root)" });
         return;

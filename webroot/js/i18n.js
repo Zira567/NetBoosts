@@ -1,11 +1,4 @@
-/**
- * NetBoost - Sistema de idiomas (ES/EN)
- *
- * `STRINGS` contiene los textos fijos de la interfaz. `t(key, vars)` los
- * devuelve en el idioma actual, sustituyendo marcadores `{{var}}` si se
- * pasan variables. `pick(obj)` resuelve un objeto bilingüe `{es, en}`
- * proveniente de los JSON de configuración (con fallback a "es").
- */
+
 
 const STRINGS = {
   es: {
@@ -73,6 +66,16 @@ const STRINGS = {
     dashUnknown: "—",
     dashGoTcp: "Preset TCP",
     dashGoDns: "DNS privado",
+    tcpPreviewTitle: "Vista previa del preset",
+    tcpPreviewDescription: "Revisa los cambios previstos. Esta vista no modifica el dispositivo.",
+    tcpPreviewApply: "Aplicar preset",
+    tcpPreviewSupported: "Se intentará aplicar",
+    tcpPreviewUnsupported: "No disponible en este kernel",
+    tcpPreviewAvoided: "Excluido por el preset",
+    tcpPreviewNeedsEnable: "Se intentará habilitar o cargar al aplicar",
+    tcpPreviewFallback: "Se usará como alternativa a {{from}}",
+    tcpPreviewCcUnavailable: "No se detectó el algoritmo preferido ni una alternativa disponible",
+    cancel: "Cancelar",
     tcpResolutionTitle: "Resolución aplicada",
     tcpResolutionOmitted: "parámetro(s) omitido(s)",
     tcpResolutionfallback: "{{from}} no disponible, se usó {{to}}",
@@ -163,6 +166,16 @@ const STRINGS = {
     dashUnknown: "—",
     dashGoTcp: "TCP preset",
     dashGoDns: "Private DNS",
+    tcpPreviewTitle: "Preset preview",
+    tcpPreviewDescription: "Review the planned changes. This preview does not modify the device.",
+    tcpPreviewApply: "Apply preset",
+    tcpPreviewSupported: "Will attempt to apply",
+    tcpPreviewUnsupported: "Unavailable in this kernel",
+    tcpPreviewAvoided: "Excluded by the preset",
+    tcpPreviewNeedsEnable: "Will attempt to enable or load when applied",
+    tcpPreviewFallback: "Will use as a fallback for {{from}}",
+    tcpPreviewCcUnavailable: "Neither the preferred algorithm nor a fallback was detected",
+    cancel: "Cancel",
     tcpResolutionTitle: "Applied resolution",
     tcpResolutionOmitted: "parameter(s) skipped",
     tcpResolutionfallback: "{{from}} unavailable, using {{to}}",
@@ -212,9 +225,6 @@ function t(key, vars) {
   const str = (STRINGS[currentLang] && STRINGS[currentLang][key]) || STRINGS.es[key] || key;
   return interpolate(str, vars);
 }
-
-// Resuelve un campo bilingüe { es, en } proveniente de los JSON de config.
-// Admite también strings planos por si algún campo no fue traducido.
 function pick(field) {
   if (field == null) return "";
   if (typeof field === "string") return field;
